@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Personal data — never commit
+snapshots/
+*.snapshot.json
+
+# Test fixtures that contain tenant-specific content.
+# If you want to contribute a test fixture, put it in tests/fixtures/public/
+# and reference it explicitly in the acceptance test.
+tests/fixtures/terminal-ux-prd-v3.md
+tests/fixtures/*-private.md
+
+# macOS
+.DS_Store
+
+# Editors
+.vscode/
+.idea/
+*.swp
+
+# Local lock files from in-flight writes
+.lock
+
+# Local config overrides
+.env
+.env.local
