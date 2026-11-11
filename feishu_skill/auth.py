@@ -18,6 +18,9 @@ import os
 import subprocess
 import time
 import warnings
+import fcntl
+import tempfile
+from contextlib import contextmanager
 from binascii import hexlify, unhexlify
 from typing import Any, Dict, Tuple
 
@@ -157,28 +160,57 @@ def _read_storage() -> Tuple[Dict[str, Any], bytes]:
 
 def _write_storage(obj: Dict[str, Any], key: bytes) -> None:
     encoded = _encrypt_storage(obj, key)
-    tmp = STORAGE_PATH + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(encoded)
-    os.replace(tmp, STORAGE_PATH)
+    fd, tmp = tempfile.mkstemp(prefix=".feishu-auth-", dir=os.path.dirname(STORAGE_PATH))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(encoded)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, STORAGE_PATH)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
 
 
 # ---------- public API ----------
 
-def _first_token_entry(obj: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
+def _entry_app_id(entry: Dict[str, Any]) -> str | None:
+    return entry.get("appId") or (entry.get("extra") or {}).get("appId")
+
+
+def _first_token_entry(obj: Dict[str, Any], app_id: str | None = None) -> Tuple[str, Dict[str, Any]]:
+    """Select the configured app's login; never guess between multiple logins."""
     tokens = obj.get("tokens") or {}
     if not tokens:
         raise FeishuAuthError(
             "No cached tokens in lark-mcp storage. Run `lark-mcp login ...`."
         )
-    outer_key = next(iter(tokens))
+    app_id = app_id or os.environ.get("FEISHU_APP_ID")
+    local = obj.get("localTokens") or {}
+    if app_id:
+        selected = local.get(app_id)
+        if selected in tokens and isinstance(tokens[selected], dict) and _entry_app_id(tokens[selected]) == app_id:
+            return selected, tokens[selected]
+        candidates = {k: v for k, v in tokens.items()
+                      if isinstance(v, dict) and _entry_app_id(v) == app_id}
+    else:
+        mapped = {k: tokens[k] for app, k in local.items()
+                  if k in tokens and isinstance(tokens[k], dict)
+                  and _entry_app_id(tokens[k]) == app}
+        candidates = mapped or tokens
+    if len(candidates) != 1:
+        raise FeishuAuthError(
+            "Cached login is missing or ambiguous. Set FEISHU_APP_ID for the intended app; "
+            "repair its local login reference before retrying. No credentials were changed."
+        )
+    outer_key = next(iter(candidates))
     entry = tokens[outer_key]
     if not isinstance(entry, dict) or "token" not in entry:
         raise FeishuAuthError("Token entry is malformed (missing 'token').")
     return outer_key, entry
 
 
-def refresh_if_needed(token_data: Dict[str, Any]) -> str:
+def refresh_if_needed(token_data: Dict[str, Any], *, force: bool = False) -> str:
     """Given the inner token entry dict, return a valid access token.
 
     If expiresAt is within REFRESH_LEEWAY, call the refresh endpoint, persist
@@ -191,16 +223,20 @@ def refresh_if_needed(token_data: Dict[str, Any]) -> str:
 
     expires_at = token_data.get("expiresAt")
     now = time.time()
-    if isinstance(expires_at, (int, float)) and expires_at - now > REFRESH_LEEWAY:
+    if not force and isinstance(expires_at, (int, float)) and expires_at - now > REFRESH_LEEWAY:
         return access
 
-    refresh = token_data.get("refreshToken")
-    client_id = token_data.get("appId")
-    client_secret = token_data.get("appSecret")
+    # lark-mcp stores these under `extra` in the token entry, not at the
+    # top level. Fall back to `extra` if the top-level keys are missing so
+    # the skill can auto-renew without re-login.
+    extra = token_data.get("extra") or {}
+    refresh = token_data.get("refreshToken") or extra.get("refreshToken")
+    client_id = token_data.get("appId") or extra.get("appId")
+    client_secret = token_data.get("appSecret") or extra.get("appSecret")
     if not (refresh and client_id and client_secret):
         # No way to refresh; surface the current token and let the caller
         # hit a 401 if it's actually dead. If it's already expired, fail fast.
-        if isinstance(expires_at, (int, float)) and expires_at <= now:
+        if force or (isinstance(expires_at, (int, float)) and expires_at <= now):
             raise FeishuAuthError(
                 "Access token expired and no refresh_token/appId/appSecret "
                 "available to renew it. Run `lark-mcp login ...`."
@@ -221,20 +257,34 @@ def refresh_if_needed(token_data: Dict[str, Any]) -> str:
             timeout=15,
         )
     except requests.RequestException as e:
-        raise FeishuAuthError(f"Refresh request failed: {e}")
+        raise FeishuAuthError(f"Refresh request failed ({type(e).__name__}).") from None
 
     try:
         body = r.json()
     except Exception:
         raise FeishuAuthError(
-            f"Refresh returned non-JSON (HTTP {r.status_code}): {r.text[:300]}"
+            f"Refresh returned non-JSON (HTTP {r.status_code})."
         )
 
     # v2 oauth/token responses return fields at the top level.
     code = body.get("code", 0)
-    if code and code != 0:
+    if r.status_code >= 400 or code or body.get("error"):
+        # Another MCP process may have rotated the same login while we waited.
+        obj, _ = _read_storage()
+        app_id = _entry_app_id(token_data)
+        pointer = (obj.get("localTokens") or {}).get(app_id)
+        updated = (obj.get("tokens") or {}).get(pointer) or {}
+        if (
+            pointer and pointer != access
+            and isinstance(updated, dict)
+            and updated.get("token") == pointer
+            and _entry_app_id(updated) == app_id
+            and updated.get("expiresAt", 0) > now + REFRESH_LEEWAY
+        ):
+            return updated["token"]
         raise FeishuAuthError(
-            f"Refresh failed: code={code} msg={body.get('msg') or body.get('error')}"
+            f"Refresh failed (HTTP {r.status_code}, code={code}). "
+            "The existing login could not be renewed; sign in again without expanding scopes."
         )
 
     new_access = body.get("access_token")
@@ -242,7 +292,7 @@ def refresh_if_needed(token_data: Dict[str, Any]) -> str:
     expires_in = body.get("expires_in")
     if not new_access:
         raise FeishuAuthError(
-            f"Refresh response missing access_token: {body}"
+            "Refresh response missing access_token. Response contents omitted."
         )
 
     token_data["token"] = new_access
@@ -256,42 +306,85 @@ def refresh_if_needed(token_data: Dict[str, Any]) -> str:
         # Replace the matching token entry. Outer key is the old access token.
         old_tokens = obj.get("tokens") or {}
         # Find entry matching our refreshToken (most reliable) or old token.
+        # Check both top-level and nested `extra` for refreshToken.
         match_key = None
         for k, v in old_tokens.items():
             if not isinstance(v, dict):
                 continue
-            if v.get("refreshToken") == refresh or v.get("token") == access:
+            v_extra = v.get("extra") or {}
+            v_refresh = v.get("refreshToken") or v_extra.get("refreshToken")
+            if _entry_app_id(v) == client_id and (v_refresh == refresh or v.get("token") == access):
                 match_key = k
                 break
         if match_key is None:
-            match_key = next(iter(old_tokens), None)
+            raise FeishuAuthError("Login changed during refresh; refusing to overwrite another cached login.")
         if match_key is not None:
-            # Merge updated fields.
+            # Merge updated fields at BOTH levels so lark-mcp (which reads
+            # from `extra`) and the skill stay in sync.
             entry = old_tokens.pop(match_key)
-            entry.update(
-                {
-                    "token": new_access,
-                    "refreshToken": new_refresh,
-                }
-            )
+            entry["token"] = new_access
+            entry["refreshToken"] = new_refresh
             if isinstance(expires_in, (int, float)):
                 entry["expiresAt"] = now + float(expires_in)
+            e_extra = entry.get("extra") or {}
+            e_extra["refreshToken"] = new_refresh
+            # Some lark-mcp versions also cache the raw oauth response here.
+            e_extra_token = e_extra.get("token") or {}
+            if isinstance(e_extra_token, dict):
+                e_extra_token["access_token"] = new_access
+                e_extra_token["refresh_token"] = new_refresh
+                if isinstance(expires_in, (int, float)):
+                    e_extra_token["expires_in"] = expires_in
+                e_extra["token"] = e_extra_token
+            entry["extra"] = e_extra
             # Re-key by new access token (matching lark-mcp convention).
             old_tokens[new_access] = entry
             obj["tokens"] = old_tokens
+            # Keep lark-mcp's app-to-token lookup aligned with the rotated key.
+            for app_id, token_key in (obj.get("localTokens") or {}).items():
+                if token_key in (match_key, access):
+                    obj["localTokens"][app_id] = new_access
             _write_storage(obj, key)
-    except FeishuAuthError:
-        # Non-fatal: we still have a valid access token in memory.
-        log.warning("refreshed token but failed to persist storage.json")
+    except (FeishuAuthError, OSError) as e:
+        raise FeishuAuthError("Token refreshed but could not be saved safely; retry from the shared login cache.") from e
 
     return new_access
 
 
-def load_token() -> str:
+@contextmanager
+def _auth_lock():
+    """Serialize local skill refreshes, whose refresh tokens rotate on use."""
+    fd = os.open(STORAGE_PATH + ".auth.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    with os.fdopen(fd, "w") as lock:
+        deadline = time.monotonic() + 20
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise FeishuAuthError("Another local authorization refresh is still running; retry shortly.")
+                time.sleep(0.1)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+def load_token(app_id: str | None = None, *, rejected_token: str | None = None) -> str:
     """Return a currently-valid Feishu user access token.
 
     Reads and decrypts lark-mcp's storage.json, auto-refreshes if expiring.
     """
-    obj, _key = _read_storage()
-    _outer, entry = _first_token_entry(obj)
-    return refresh_if_needed(entry)
+    with _auth_lock():
+        obj, key = _read_storage()
+        outer, entry = _first_token_entry(obj, app_id)
+        access = refresh_if_needed(entry, force=bool(rejected_token and entry["token"] == rejected_token))
+        # Repair an orphaned reference only when selection was unambiguous.
+        fresh, key = _read_storage()
+        selected_app = _entry_app_id(entry)
+        local = fresh.get("localTokens") or {}
+        if selected_app and local.get(selected_app) not in fresh.get("tokens", {}):
+            fresh.setdefault("localTokens", {})[selected_app] = access
+            _write_storage(fresh, key)
+        return access

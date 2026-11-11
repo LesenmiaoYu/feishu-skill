@@ -214,10 +214,13 @@ def mermaid_code_to_addon(block: dict, mermaid_source: Optional[str] = None) -> 
     """Mutate ``block`` into an AddOn (type 40) mermaid block in place.
 
     - Sets ``block_type = 40``.
-    - Sets ``add_ons.component_type_id = 'blk_mermaid'``.
-    - Sets ``add_ons.record = json.dumps({'code': <source>})``.
+    - Sets ``add_ons.component_type_id = 'blk_631fefbbae02400430b8f9f4'`` — the
+      component that actually renders; ``blk_mermaid`` is API-accepted but broken.
+    - Sets ``add_ons.record = json.dumps({'data': <source>, 'theme', 'view'})``.
     - Preserves ``block_id`` and any ``children`` array.
     - Removes the legacy ``code`` field.
+
+    Used by Markdown import to preserve editable Mermaid source in Feishu.
 
     Returns the mutated block (also the same object as input).
     """
@@ -226,8 +229,11 @@ def mermaid_code_to_addon(block: dict, mermaid_source: Optional[str] = None) -> 
     block["block_type"] = 40
     block.pop("code", None)
     block["add_ons"] = {
-        "component_type_id": "blk_mermaid",
-        "record": json.dumps({"code": mermaid_source}, ensure_ascii=False),
+        "component_type_id": "blk_631fefbbae02400430b8f9f4",
+        "record": json.dumps(
+            {"data": mermaid_source, "theme": "default", "view": "chart"},
+            ensure_ascii=False,
+        ),
     }
     return block
 

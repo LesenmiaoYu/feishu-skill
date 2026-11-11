@@ -83,6 +83,10 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="cmd", metavar="<command>")
     sub.required = True
 
+    p_auth = sub.add_parser("auth-check", help="Renew the existing login if needed and verify read access")
+    p_auth.add_argument("--path", default="/open-apis/authen/v1/user_info",
+                        help="Read-only OpenAPI path to verify; response contents are not printed")
+
     # read
     p_read = sub.add_parser("read", help="Read a Feishu doc and print markdown to stdout")
     p_read.add_argument("url", help="Feishu doc or wiki URL")
@@ -108,6 +112,12 @@ def build_parser() -> argparse.ArgumentParser:
         dest="parent_wiki",
         default=None,
         help="Wiki parent node token (moves the new doc into the wiki under this parent)",
+    )
+    p_new.add_argument(
+        "--parent-folder",
+        dest="parent_folder",
+        default=None,
+        help="Drive folder token (creates the new doc inside this folder)",
     )
     p_new.add_argument(
         "--from",
@@ -161,6 +171,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_list = sub.add_parser("list-snapshots", help="List available snapshots for a doc")
     p_list.add_argument("url")
 
+    # cleanup-temps
+    p_cleanup = sub.add_parser(
+        "cleanup-temps",
+        help="Preview old skill temp docs; deletion requires --apply",
+    )
+    p_cleanup.add_argument("--apply", action="store_true", help="Delete the listed eligible temp docs")
+    p_cleanup.add_argument("--include-legacy", action="store_true", help="Also inspect exact legacy temp names at drive root")
+
     return parser
 
 
@@ -169,11 +187,9 @@ def build_parser() -> argparse.ArgumentParser:
 # -----------------------------------------------------------------------------
 def _make_client(verbose: bool):
     """Build a FeishuClient using the shared auth module. Raises on auth failure."""
-    from feishu_skill.auth import load_token  # type: ignore
     from feishu_skill.api import FeishuClient  # type: ignore
 
-    token = load_token()
-    return FeishuClient(token)
+    return FeishuClient.from_local_auth()
 
 
 def _dispatch(args: argparse.Namespace) -> int:
@@ -188,7 +204,7 @@ def _dispatch(args: argparse.Namespace) -> int:
 
         if isinstance(e, FeishuAuthError):
             _eprint(f"auth error: {e}")
-            _eprint("hint: run `lark-mcp login ...` to refresh your Feishu OAuth token.")
+            _eprint("hint: inspect the auth error above; log in only if the existing login cannot be renewed.")
             return EXIT_AUTH
         _eprint(f"failed to initialize Feishu client: {e}")
         if verbose:
@@ -198,6 +214,13 @@ def _dispatch(args: argparse.Namespace) -> int:
     cmd = args.cmd
 
     try:
+        if cmd == "auth-check":
+            if not args.path.startswith("/open-apis/") or "?" in args.path:
+                raise ValueError("auth-check requires an /open-apis/ path without query parameters")
+            client.get(args.path)
+            _print_json({"ok": True, "authenticated": True, "read_verified": True})
+            return EXIT_OK
+
         if cmd == "read":
             # Owned by Agent D (doc_reader) — we just glue it.
             from feishu_skill.url_resolve import resolve_to_docx  # type: ignore
@@ -262,6 +285,7 @@ def _dispatch(args: argparse.Namespace) -> int:
                     client,
                     args.title,
                     parent_wiki=args.parent_wiki,
+                    parent_folder=args.parent_folder,
                     md_path=md_path,
                     verbose=verbose,
                 )
@@ -381,6 +405,13 @@ def _dispatch(args: argparse.Namespace) -> int:
                 target_path = args.snapshot_id
             snap_restore(client, doc_id, target_path)
             _print_json({"ok": True, "doc_id": doc_id, "restored_from": target_path})
+            return EXIT_OK
+
+        if cmd == "cleanup-temps":
+            from feishu_skill.ops.cleanup import cleanup_temps as op_cleanup  # type: ignore
+
+            result = op_cleanup(client, verbose=verbose, apply=args.apply, include_legacy=args.include_legacy)
+            _print_json(result)
             return EXIT_OK
 
         if cmd == "list-snapshots":

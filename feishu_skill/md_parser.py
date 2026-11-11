@@ -4,15 +4,14 @@ This module implements the hybrid strategy from ``spec.md`` §6.3:
 
 1. Extract (a) local image references and (b) mermaid fenced blocks from
    the markdown file, preserving document order.
-2. Upload each image directly to the *target* docx so the resulting
-   ``file_token`` is scoped correctly.
+2. Resolve local image paths for upload after the target image blocks exist.
 3. Call Feishu's own ``docx.builtin.import`` to produce a temp docx from
    the markdown (Feishu handles tables, rich text, nested lists, etc.
    correctly — we don't try to out-parse it locally).
 4. List all blocks of the temp doc, walk them in document order, apply
    ``fixups.strip_block`` to every block, patch Image blocks with the
-   real ``file_token`` + IHDR dimensions, and convert Code blocks whose
-   content is mermaid source into AddOn (type 40) ``blk_mermaid`` blocks.
+   pending image paths, and convert Mermaid Code blocks into native AddOn
+   (type 40) ``blk_631fefbbae02400430b8f9f4`` blocks.
 5. Return a ``(top_children_ids, descendants, stats)`` tuple ready for
    the caller (``ops/write.py``) to batch-post to the target doc.
 
@@ -25,10 +24,12 @@ import json
 import logging
 import os
 import re
+import sys
 import time
+from pathlib import Path
 from typing import TYPE_CHECKING, List, Optional, Tuple
 
-from . import fixups
+from . import fixups, table_width
 
 if TYPE_CHECKING:
     from .api import FeishuClient
@@ -58,6 +59,129 @@ _MIME_BY_EXT = {
 _IMAGE_RE = re.compile(r"!\[([^\]]*)\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 # Extract ``` ```mermaid\n...\n``` ``` fenced blocks in document order.
 _MERMAID_RE = re.compile(r"```mermaid[^\n]*\n(.*?)```", re.DOTALL)
+
+
+# ---------------------------------------------------------------------------
+# Hidden temp-folder management
+#
+# Every markdown-to-blocks port goes through Feishu's import API, which *always*
+# produces a real docx in the user's drive. To keep these out of drive root we
+# mount them inside a dedicated folder (``claude-skill-temp``) and reference its
+# token by cache file. See ops/cleanup.py for the sweep.
+# ---------------------------------------------------------------------------
+
+TEMP_FOLDER_NAME = "claude-skill-temp"
+# Legacy temp-doc name prefixes (pre-folder fix) — kept for cleanup-temps sweep.
+LEGACY_TEMP_PREFIXES = ("append-temp", "insert-temp", "port-temp")
+
+_TEMP_FOLDER_TOKEN_CACHE = Path.home() / ".claude" / "skills" / "feishu" / ".temp_folder_token"
+
+
+def _cached_temp_folder_token() -> Optional[str]:
+    try:
+        token = _TEMP_FOLDER_TOKEN_CACHE.read_text(encoding="utf-8").strip()
+        return token or None
+    except (OSError, FileNotFoundError):
+        return None
+
+
+def _save_temp_folder_token(token: str) -> None:
+    _TEMP_FOLDER_TOKEN_CACHE.parent.mkdir(parents=True, exist_ok=True)
+    _TEMP_FOLDER_TOKEN_CACHE.write_text(token, encoding="utf-8")
+
+
+def _invalidate_temp_folder_cache() -> None:
+    try:
+        _TEMP_FOLDER_TOKEN_CACHE.unlink()
+    except (OSError, FileNotFoundError):
+        pass
+
+
+def find_temp_folder(client: "FeishuClient") -> Optional[str]:
+    """Search drive root for an existing claude-skill-temp folder. Returns its
+    token or None if not present."""
+    page_token: Optional[str] = None
+    while True:
+        params: dict = {"page_size": 200}
+        if page_token:
+            params["page_token"] = page_token
+        data = client.get("/open-apis/drive/v1/files", **params)
+        for f in data.get("files", []) or []:
+            if f.get("type") == "folder" and f.get("name") == TEMP_FOLDER_NAME:
+                return f.get("token")
+        if not data.get("has_more"):
+            return None
+        page_token = data.get("next_page_token")
+        if not page_token:
+            return None
+
+
+def _create_temp_folder(client: "FeishuClient") -> str:
+    resp = client.post(
+        "/open-apis/drive/v1/files/create_folder",
+        json={"name": TEMP_FOLDER_NAME, "folder_token": ""},
+    )
+    token = resp.get("token")
+    if not token:
+        raise RuntimeError(f"failed to create {TEMP_FOLDER_NAME} folder: {resp}")
+    return token
+
+
+def get_temp_folder_token(client: "FeishuClient", *, allow_cache: bool = True) -> str:
+    """Return the drive token of the hidden temp folder, creating it if needed."""
+    if allow_cache:
+        cached = _cached_temp_folder_token()
+        if cached:
+            return cached
+    existing = find_temp_folder(client)
+    if existing:
+        _save_temp_folder_token(existing)
+        return existing
+    created = _create_temp_folder(client)
+    _save_temp_folder_token(created)
+    return created
+
+
+def delete_temp_doc(client: "FeishuClient", temp_doc_id: str, *, tag: str = "feishu") -> bool:
+    """Best-effort delete of a temp docx. Never raises. Returns True on success.
+
+    Retries up to 3x on Feishu's transient errors:
+      - 1061045 resource contention (concurrent op on same file)
+      - 1061001 unknown error (sometimes occurs immediately post-import)
+    Treats 1061007 ("file has been delete") as success — the doc is already gone.
+    """
+    if not temp_doc_id:
+        return False
+    for attempt in (1, 2, 3):
+        try:
+            client.delete(f"/open-apis/drive/v1/files/{temp_doc_id}?type=docx")
+            return True
+        except Exception as e:  # noqa: BLE001
+            msg = str(e)
+            if "1061007" in msg:  # already deleted
+                return True
+            if "1061045" in msg or "1061001" in msg:
+                if attempt < 3:
+                    time.sleep(0.4 * attempt)
+                    continue
+            print(f"[{tag}] warn: failed to delete temp doc {temp_doc_id}: {e}", file=sys.stderr)
+            return False
+    return False
+
+
+def _move_to_temp_folder(client: "FeishuClient", doc_id: str, folder_token: str) -> bool:
+    """Move a freshly-imported docx into the hidden temp folder. Best-effort.
+    Returns True on success. Some Feishu API versions accept body json, others
+    accept query params — try both. Never raises."""
+    try:
+        client.post(
+            f"/open-apis/drive/v1/files/{doc_id}/move",
+            json={"type": "docx", "folder_token": folder_token},
+        )
+        return True
+    except Exception as e:  # noqa: BLE001
+        print(f"[md_parser] warn: move-to-temp-folder failed for {doc_id}: {e}", file=sys.stderr)
+        return False
 
 
 # ---- Public API -------------------------------------------------------------
@@ -122,6 +246,29 @@ def md_to_descendants(
     stats["temp_doc_id"] = temp_doc_id
     log.info("temp doc imported: %s", temp_doc_id)
 
+    # From here on, any failure must delete the temp doc before re-raising,
+    # otherwise the temp leaks into the user's drive.
+    try:
+        return _build_descendants(
+            client, temp_doc_id, md_images, md_mermaids,
+            pending_image_paths, stats, warnings,
+        )
+    except Exception:
+        delete_temp_doc(client, temp_doc_id, tag="md_parser")
+        raise
+
+
+def _build_descendants(
+    client: "FeishuClient",
+    temp_doc_id: str,
+    md_images: List[Tuple[str, str]],
+    md_mermaids: List[str],
+    pending_image_paths: List[Optional[str]],
+    stats: dict,
+    warnings: List[str],
+) -> Tuple[List[str], List[dict], dict]:
+    """Inner body of md_to_descendants; extracted so the caller can wrap it in
+    a try/except that guarantees temp-doc cleanup on failure."""
     # --- Step 4: list temp blocks + build an in-order walk ------------------
     temp_blocks = _list_blocks(client, temp_doc_id)
     by_id = {b["block_id"]: b for b in temp_blocks}
@@ -161,38 +308,15 @@ def md_to_descendants(
             f"only {len(image_blocks)} image blocks"
         )
 
-    # --- Step 5b: render mermaid code blocks to PNG via kroki.io -----------
-    # Feishu's native `blk_mermaid` AddOn accepts API writes but doesn't
-    # actually render as a diagram — it just shows as a code block. Until
-    # Feishu publishes a supported mermaid component_type_id, we render to
-    # PNG via the public kroki.io service and embed as an image block via
-    # the same empty-image → upload → patch flow as local images.
+    # --- Step 5b: preserve Mermaid source in native editable AddOns --------
+    # Use the same schema as the standalone mermaid operation. Diagram source
+    # stays within Feishu; no external rendering service receives document text.
     mermaid_blocks = [b for b in ordered if fixups.is_mermaid_code(b)]
-    mermaid_tmp_dir: Optional[str] = None
-    if mermaid_blocks:
-        import tempfile
-
-        mermaid_tmp_dir = tempfile.mkdtemp(prefix="feishu-mermaid-")
-        stats["_tmp_dir"] = mermaid_tmp_dir
-        for i, b in enumerate(mermaid_blocks):
-            # Prefer the md source (clean text) over extracting from the
-            # imported code block, because the importer may wrap or re-indent.
-            src = md_mermaids[i] if i < len(md_mermaids) else fixups.extract_code_text(b)
-            try:
-                png = _render_mermaid_kroki(src)
-            except Exception as e:  # noqa: BLE001 — render failure shouldn't kill port
-                warnings.append(f"mermaid render failed ({src[:40]!r}...): {e}")
-                continue
-            png_path = os.path.join(mermaid_tmp_dir, f"mermaid-{i}.png")
-            with open(png_path, "wb") as f:
-                f.write(png)
-            # Convert code block to empty image block in place. The caller's
-            # post-create pass will upload the PNG and patch the token.
-            b["block_type"] = 27
-            b.pop("code", None)
-            b["image"] = {}
-            stats["pending_images"].append((b["block_id"], png_path))
-            stats["mermaids_converted"] += 1
+    for i, b in enumerate(mermaid_blocks):
+        # Prefer the original source over the importer's re-indented text.
+        src = md_mermaids[i] if i < len(md_mermaids) else fixups.extract_code_text(b)
+        fixups.mermaid_code_to_addon(b, src)
+        stats["mermaids_converted"] += 1
 
     # Any lingering block_type 21 (Diagram) cannot be created. Skip with a
     # warning — these are rare and only appear if the md had native diagrams.
@@ -205,6 +329,15 @@ def md_to_descendants(
             # Convert to an empty text block so the tree remains valid.
             b["block_type"] = 2
             b["text"] = {"elements": [], "style": {}}
+
+    # --- Step 5c: content-proportional table column widths -----------------
+    # The importer hands every column the same width, so a two-character
+    # "编号" column eats as much space as the prose beside it and the prose
+    # wraps. Re-measure and redistribute before the tree is flattened, while
+    # the cell text is still reachable through ``by_id``.
+    tables_adjusted = table_width.apply_table_widths(ordered, by_id, warnings)
+    if tables_adjusted:
+        stats["tables_resized"] = tables_adjusted
 
     # --- Step 6: strip + flatten for the descendant payload -----------------
     top_children_ids: List[str] = list(temp_root.get("children") or [])
@@ -348,17 +481,61 @@ def _upload_image(
     return token, dims
 
 
+_INLINE_CODE_RE = re.compile(r"`+[^`\n]*?`+")
+
+
+def _escape_latex_dollars(md: str) -> str:
+    """Escape unescaped ``$`` outside fenced code blocks and inline code spans.
+
+    Feishu's docx import treats ``$...$`` pairs as inline LaTeX math, which
+    silently eats text between dollars in money-heavy docs (e.g.
+    ``$600 ... $0.35`` collapses into a single equation block, swallowing
+    everything in between). CommonMark's ``\\$`` escape is respected, so we
+    rewrite ``$`` → ``\\$`` everywhere that isn't already inside a code
+    span / fence (where dollars are literal anyway).
+    """
+    out_lines: List[str] = []
+    in_fence = False
+    fence_marker: Optional[str] = None
+    for line in md.splitlines(keepends=True):
+        stripped = line.lstrip()
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            marker = "```" if stripped.startswith("```") else "~~~"
+            if not in_fence:
+                in_fence = True
+                fence_marker = marker
+            elif fence_marker == marker:
+                in_fence = False
+                fence_marker = None
+            out_lines.append(line)
+            continue
+        if in_fence:
+            out_lines.append(line)
+            continue
+        # Mask inline code spans, transform text outside them.
+        parts: List[str] = []
+        last = 0
+        for m in _INLINE_CODE_RE.finditer(line):
+            parts.append(re.sub(r"(?<!\\)\$", r"\\$", line[last : m.start()]))
+            parts.append(m.group(0))
+            last = m.end()
+        parts.append(re.sub(r"(?<!\\)\$", r"\\$", line[last:]))
+        out_lines.append("".join(parts))
+    return "".join(out_lines)
+
+
 def _import_markdown(
     client: "FeishuClient",
     md_path: str,
     display_name: str,
 ) -> str:
     """Upload the markdown via ``ccm_import_open`` and start an import task
-    that produces a temp ``docx``. Polls until the task reports success.
+    that produces a temp ``docx`` mounted inside the hidden
+    ``claude-skill-temp`` folder. Polls until the task reports success.
     Returns the temp doc id.
     """
-    with open(md_path, "rb") as f:
-        content = f.read()
+    with open(md_path, "r", encoding="utf-8") as f:
+        content = _escape_latex_dollars(f.read()).encode("utf-8")
 
     files = {
         "file_name": (None, "docx.md"),
@@ -373,16 +550,24 @@ def _import_markdown(
     if not file_token:
         raise RuntimeError(f"md upload returned no file_token: {up}")
 
-    task = client.post(
-        "/open-apis/drive/v1/import_tasks",
-        json={
-            "file_extension": "md",
-            "file_name": display_name,
-            "file_token": file_token,
-            "type": "docx",
-            "point": {"mount_type": 1, "mount_key": ""},
-        },
-    )
+    def _start_task() -> dict:
+        # Feishu's import_tasks API mounts files to drive root (mount_type=1 is
+        # "MyDrive root", not arbitrary folder). We import to root, then MOVE
+        # into the hidden temp folder right after the doc id is available.
+        return client.post(
+            "/open-apis/drive/v1/import_tasks",
+            json={
+                "file_extension": "md",
+                "file_name": display_name,
+                "file_token": file_token,
+                "type": "docx",
+                "point": {"mount_type": 1, "mount_key": ""},
+            },
+        )
+
+    folder_token = get_temp_folder_token(client, allow_cache=True)
+    task = _start_task()
+
     ticket = task.get("ticket")
     if not ticket:
         raise RuntimeError(f"import_tasks returned no ticket: {task}")
@@ -396,6 +581,10 @@ def _import_markdown(
             doc_id = result.get("token")
             if not doc_id:
                 raise RuntimeError(f"import finished but no token: {result}")
+            # Immediately move the temp doc into the hidden folder so it never
+            # appears at drive root in the UI. If move fails the doc remains at
+            # root but will still be cleaned up in the op's finally block.
+            _move_to_temp_folder(client, doc_id, folder_token)
             return doc_id
         if status not in (1, 2):  # 1=processing, 2=upload done
             raise RuntimeError(f"import task failed: {result}")
@@ -512,37 +701,3 @@ def _sanity_check(block: dict, warnings: List[str]) -> None:
         warnings.append(
             f"block {block.get('block_id')} type {btype} missing required key '{key}'"
         )
-
-
-# ---------------------------------------------------------------------------
-# Mermaid rendering via kroki.io
-# ---------------------------------------------------------------------------
-
-_KROKI_URL = os.environ.get("FEISHU_KROKI_URL", "https://kroki.io/mermaid/png")
-_KROKI_TIMEOUT = 15  # seconds
-
-
-def _render_mermaid_kroki(source: str) -> bytes:
-    """POST a mermaid source to kroki.io and return the rendered PNG bytes.
-
-    Raises RuntimeError with a readable message on any failure. Kroki is a
-    public service; override the endpoint with FEISHU_KROKI_URL if you run
-    your own instance.
-    """
-    import requests as _requests  # local import keeps cold start cheap
-
-    if not source or not source.strip():
-        raise RuntimeError("empty mermaid source")
-    r = _requests.post(
-        _KROKI_URL,
-        data=source.encode("utf-8"),
-        headers={"Content-Type": "text/plain"},
-        timeout=_KROKI_TIMEOUT,
-    )
-    if r.status_code != 200:
-        raise RuntimeError(
-            f"kroki returned HTTP {r.status_code}: {r.text[:200]}"
-        )
-    if not r.content or r.content[:8] != b"\x89PNG\r\n\x1a\n":
-        raise RuntimeError("kroki returned non-PNG response")
-    return r.content

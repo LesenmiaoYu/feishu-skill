@@ -19,9 +19,16 @@ def _feishu_url_for_docx(doc_id: str) -> str:
     return f"https://feishu.cn/docx/{doc_id}"
 
 
-def _create_empty_docx(client, title: str) -> str:
-    """POST /docx/v1/documents  →  document_id."""
-    resp = client.post("/open-apis/docx/v1/documents", json={"title": title})
+def _create_empty_docx(client, title: str, folder_token: str | None = None) -> str:
+    """POST /docx/v1/documents  →  document_id.
+
+    If folder_token is provided, the new doc is created inside that drive
+    folder. Otherwise it lands at drive root.
+    """
+    body: dict[str, Any] = {"title": title}
+    if folder_token:
+        body["folder_token"] = folder_token
+    resp = client.post("/open-apis/docx/v1/documents", json=body)
     data = resp.get("data", resp) or {}
     doc = data.get("document") or data
     doc_id = doc.get("document_id") or doc.get("document", {}).get("document_id")
@@ -70,13 +77,14 @@ def create(
     title: str,
     *,
     parent_wiki: str | None = None,
+    parent_folder: str | None = None,
     md_path: str | None = None,
     verbose: bool = False,
 ) -> dict:
-    """Create a new docx (optionally populated from markdown, optionally moved
-    into a wiki space)."""
-    # 1. Create empty doc
-    doc_id = _create_empty_docx(client, title)
+    """Create a new docx (optionally populated from markdown, optionally placed
+    in a drive folder or moved into a wiki space)."""
+    # 1. Create empty doc (inside drive folder if parent_folder given)
+    doc_id = _create_empty_docx(client, title, folder_token=parent_folder)
     if verbose:
         print(f"[create] new doc_id={doc_id}", file=sys.stderr)
 
@@ -96,6 +104,7 @@ def create(
         result["blocks_created"] = sub.get("blocks_appended", 0)
         result["images_uploaded"] = sub.get("images_uploaded", 0)
         result["mermaids_converted"] = sub.get("mermaids_converted", 0)
+        result["tables_resized"] = sub.get("tables_resized", 0)
         if sub.get("warnings"):
             result["warnings"] = sub["warnings"]
 

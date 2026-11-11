@@ -1,151 +1,47 @@
 #!/usr/bin/env bash
-# install.sh — set up the feishu skill for Claude Code.
-#
-# Clones-in-place: this script assumes you cloned the repo somewhere (e.g.
-# ~/dev/feishu-skill) and want Claude Code to load it from ~/.claude/skills/feishu.
-#
-# What it does:
-#   1. Verifies prerequisites (python3, pip, node, npm, lark-mcp CLI)
-#   2. Installs Python dependencies
-#   3. Creates a symlink at ~/.claude/skills/feishu pointing to this repo
-#      (or prints a notice if you're already there)
-#   4. Prints next-step instructions for logging in with lark-mcp
-#
-# Re-runnable and idempotent.
-
+# Install one shared checkout for Codex and Claude Code; preserve other installs.
 set -euo pipefail
 
-REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-TARGET="$HOME/.claude/skills/feishu"
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+fail() { printf '[install] %s\n' "$*" >&2; exit 1; }
 
-log()   { printf "\033[36m[install]\033[0m %s\n" "$*"; }
-ok()    { printf "\033[32m[ok]\033[0m %s\n" "$*"; }
-warn()  { printf "\033[33m[warn]\033[0m %s\n" "$*"; }
-fail()  { printf "\033[31m[fail]\033[0m %s\n" "$*" >&2; exit 1; }
+[[ "$(uname -s)" == Darwin ]] || fail "macOS is required for the existing Keychain integration."
+command -v python3 >/dev/null || fail "Install Python 3.10+."
+command -v node >/dev/null || fail "Install Node.js 20+."
+command -v lark-mcp >/dev/null || fail "Install @larksuiteoapi/lark-mcp, then rerun."
+python3 -c 'import sys; sys.exit(sys.version_info < (3,10))' || fail "Python 3.10+ is required."
+node -e 'process.exit(Number(process.versions.node.split(".")[0]) < 20 ? 1 : 0)' || fail "Node.js 20+ must run successfully; set PATH to a working supported Node installation."
 
-# ---------- 1. platform check ----------
-case "$(uname -s)" in
-  Darwin) ;;
-  *) fail "feishu skill v1 is macOS only (uses the Keychain for token storage). Linux/Windows support is not implemented." ;;
-esac
-ok "platform: macOS"
-
-# ---------- 2. prerequisite checks ----------
-require() {
-  local bin="$1" hint="$2"
-  if ! command -v "$bin" >/dev/null 2>&1; then
-    fail "$bin not found. $hint"
+# Preflight every target before writing any link.
+for target in "$HOME/.agents/skills/feishu" "$HOME/.claude/skills/feishu"; do
+  if [[ -e "$target" || -L "$target" ]]; then
+    resolved="$(python3 -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).resolve())' "$target")"
+    [[ "$resolved" == "$REPO_DIR" ]] || fail "Existing $target points elsewhere; preserve it and resolve the installation path explicitly."
   fi
-  ok "$bin: $(command -v "$bin")"
-}
+done
 
-require python3 "Install Python 3.9+ (https://www.python.org/downloads/ or brew install python)"
-require pip3    "Comes with Python 3. Try 'python3 -m ensurepip --upgrade'"
-require node    "Install Node.js 18+ (https://nodejs.org/ or brew install node)"
-require npm     "Comes with Node.js."
-
-if ! command -v lark-mcp >/dev/null 2>&1; then
-  log "lark-mcp CLI not found — installing globally..."
-  npm install -g @larksuiteoapi/lark-mcp
-  ok "lark-mcp installed: $(command -v lark-mcp)"
-else
-  ok "lark-mcp: $(command -v lark-mcp)"
+if [[ ! -x "$REPO_DIR/.venv/bin/python" ]]; then
+  python3 -m venv "$REPO_DIR/.venv"
 fi
+"$REPO_DIR/.venv/bin/python" -m pip install --quiet -r "$REPO_DIR/requirements.txt"
 
-# ---------- 3. python deps ----------
-log "installing Python dependencies from requirements.txt"
-pip3 install --user --quiet -r "$REPO_DIR/requirements.txt" || {
-  warn "pip3 --user failed; trying without --user"
-  pip3 install --quiet -r "$REPO_DIR/requirements.txt"
-}
-ok "python deps installed"
-
-# ---------- 4. symlink into ~/.claude/skills/feishu ----------
-mkdir -p "$HOME/.claude/skills"
-if [[ -L "$TARGET" ]]; then
-  cur="$(readlink "$TARGET")"
-  if [[ "$cur" == "$REPO_DIR" ]]; then
-    ok "symlink already correct: $TARGET -> $REPO_DIR"
-  else
-    warn "existing symlink $TARGET -> $cur; replacing"
-    rm "$TARGET"
-    ln -s "$REPO_DIR" "$TARGET"
-    ok "linked $TARGET -> $REPO_DIR"
+for target in "$HOME/.agents/skills/feishu" "$HOME/.claude/skills/feishu"; do
+  if [[ ! -e "$target" && ! -L "$target" ]]; then
+    mkdir -p "$(dirname "$target")"
+    ln -s "$REPO_DIR" "$target"
   fi
-elif [[ -e "$TARGET" ]]; then
-  if [[ "$TARGET" == "$REPO_DIR" ]]; then
-    ok "repo is already installed in place at $TARGET"
-  else
-    fail "$TARGET exists and is not a symlink. Back it up and remove it, then re-run."
-  fi
-else
-  ln -s "$REPO_DIR" "$TARGET"
-  ok "linked $TARGET -> $REPO_DIR"
-fi
-
-# ---------- 5. make the CLI executable ----------
+done
 chmod +x "$REPO_DIR/bin/feishu"
-ok "bin/feishu executable"
+"$REPO_DIR/bin/feishu" --help >/dev/null
 
-# ---------- 6. smoke test the imports ----------
-log "running import smoke test"
-(
-  cd "$REPO_DIR"
-  python3 -c "
-import sys
-sys.path.insert(0, '.')
-import feishu_skill.auth
-import feishu_skill.api
-import feishu_skill.url_resolve
-import feishu_skill.md_parser
-import feishu_skill.doc_reader
-import feishu_skill.snapshot
-import feishu_skill.ops.write
-import feishu_skill.ops.read
-print('ok')
-" >/dev/null
-) && ok "imports clean" || fail "import smoke test failed — check the error above"
+cat <<'NEXT'
+Installed the shared skill for Codex and Claude Code.
+Existing login and scopes were preserved.
 
-# ---------- 7. next steps ----------
-cat <<'EONEXT'
+Verify authorization:
+  ~/.agents/skills/feishu/bin/feishu auth-check
 
--------------------------------------------------------------------------
-Install complete. Next steps:
--------------------------------------------------------------------------
-1. Create a Feishu/Lark app at:
-     Feishu China:       https://open.feishu.cn/app
-     International Lark: https://open.larksuite.com/app
-
-   You'll need an internal/custom app (not a marketplace app). Copy:
-     - App ID       (starts with cli_...)
-     - App Secret
-
-2. Enable these scopes on the app (Permissions & Scopes tab):
-     docx:document
-     drive:drive
-     wiki:wiki
-     bitable:app
-     sheets:spreadsheet
-     contact:user.base:readonly
-     offline_access
-
-   Publish the app for your own use (or have an admin approve it).
-
-3. Log in with lark-mcp so the skill has a user access token:
-     lark-mcp login -a <APP_ID> -s <APP_SECRET> \
-       --scope "docx:document drive:drive wiki:wiki bitable:app sheets:spreadsheet contact:user.base:readonly offline_access"
-
-   This will open a browser. Log in with the account whose docs you want
-   to edit. The token is cached in the macOS Keychain.
-
-4. (International Lark users only) Set the API region:
-     export FEISHU_API_BASE=https://open.larksuite.com
-   Add this to your shell rc file.
-
-5. Restart Claude Code. The "feishu" skill should appear in /skills.
-
-6. Try it:
-     ~/.claude/skills/feishu/bin/feishu read <paste a Feishu doc URL>
-
-Full usage, troubleshooting, and architecture details: README.md
-EONEXT
+If no login exists, complete the setup in README.md.
+For user-mode Lark MCP, retain existing app settings and include --oauth.
+The installer does not restart applications or start a login flow.
+NEXT

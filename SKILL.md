@@ -1,105 +1,66 @@
 ---
 name: feishu
-description: Read and write Feishu (Lark) docx documents from the conversation. Replaces, appends, patches, or reads Feishu doc content with full rich-text fidelity including tables, mermaid diagrams, images, and inline formatting. Use whenever the user shares a feishu.cn/docx/ or feishu.cn/wiki/ URL and asks to read, edit, or port content into it, or when the user asks for output to land "in Feishu" instead of as a local markdown file. Trigger phrases include "port md to feishu", "write to the feishu doc", "read the feishu doc at <URL>", "update the feishu section on X", "append to that feishu doc", "make a new feishu doc", or any request where the user wants a PRD/report/spec delivered directly into Feishu instead of as a .md file.
+description: Read, create, and edit Feishu/Lark docx documents and docx-backed wiki pages, including tables, images, and native Mermaid. Use for requested Feishu document delivery and for expired Lark MCP authorization. Provides shared OAuth/API helpers for Base and Sheets; document commands accept docx/wiki URLs only.
 ---
 
-# feishu
+# Feishu
 
-Turns Feishu into the primary working surface for docs instead of local `.md` files. Writes markdown to Feishu docx with full fidelity (headings, tables, native editable mermaid, images, rich text), reads Feishu docx back as markdown, and supports block-level edits with automatic snapshot/rollback.
+Use the installed `bin/feishu` CLI. The shared installation is normally `~/.agents/skills/feishu`, available to Codex and Claude Code. Keep the user's existing Feishu document as the canonical artifact.
 
-## What this skill does
+## Choose the operation
 
-- Writes local markdown into a Feishu docx with full rich-text fidelity
-- Reads any Feishu docx/wiki URL back into the conversation as markdown
-- Patches individual blocks or appends/inserts content without rewriting the whole doc
-- Creates new docx documents, optionally under a wiki parent
-- Converts ` ```mermaid ` fences into native editable Feishu AddOn blocks (block_type 40, `blk_mermaid`), not rasterized images
-- Snapshots the doc before every destructive operation and supports rollback
-
-## When to invoke
-
-Invoke this skill whenever any of the following is true:
-
-- The user pastes a `feishu.cn/docx/...` or `feishu.cn/wiki/...` URL and wants to read, edit, or write to it
-- The user says things like "port this to feishu", "write this into that feishu doc", "update the PRD doc on feishu", "append to the feishu doc", "make a new feishu doc called X", "what does the feishu doc at <URL> say", "replace the section on X in that feishu doc"
-- The user asks for any PRD, spec, report, timeline, or long-form output to go "into feishu" instead of as a local `.md` file
-- The user asks for a mermaid diagram to be inserted into a known Feishu doc
-- The user asks to roll back or snapshot a Feishu doc
-
-Do NOT invoke this skill for:
-
-- IM messaging (use the existing `lark` MCP preset)
-- Bitable / Sheet / Mindnote / Board manipulation (v1 is docx-only)
-- Local markdown rendering (this skill writes to Feishu, it doesn't render locally)
-
-## Available operations
-
-All operations run through a single CLI at `~/.claude/skills/feishu/bin/feishu` and emit JSON on stdout.
-
-| Subcommand | Purpose |
+| Request | Operation |
 |---|---|
-| `read <url>` | Pull Feishu doc content back as markdown (images/mermaid sources preserved) |
-| `write <url> --from <md>` | Replace entire doc content from a markdown file (auto-snapshots first) |
-| `new --title "..." [--parent-wiki <node-token>] [--from <md>]` | Create a new docx and optionally seed with markdown |
-| `append <url> --from <md>` | Append markdown to the end of a doc |
-| `insert <url> --after <block-id> --from <md>` | Insert markdown after a specific block |
-| `patch <url> --block <block-id> --content "..."` | Replace the content of a single block (auto-snapshots first) |
-| `mermaid <url> [--after <block-id>] --source "..."` | Insert a native editable mermaid AddOn block |
-| `snapshot <url>` | Manual snapshot of current doc state |
-| `restore <url> --snapshot <id>` | Roll back to a snapshot (creates a safety snapshot first) |
-| `list-snapshots <url>` | List all snapshots for a doc |
+| Read a docx or docx-backed wiki | `read <url>` |
+| Add content to an existing document | `append <url> --from <md>` |
+| Add content after a particular block | `insert <url> --after <block-id> --from <md>` |
+| Change a particular text block | `patch <url> --block <block-id> --content "..."` |
+| Create a document | `new --title "..." [--parent-wiki <token> | --parent-folder <token>] [--from <md>]` |
+| Insert native Mermaid | `mermaid <url> [--after <block-id>] --source "..."` |
+| Back up / inspect backups | `snapshot <url>` / `list-snapshots <url>` |
+| Explicitly restore a chosen snapshot | `restore <url> --snapshot <id>` |
+| Explicit full replacement or a new empty document | `write <url> --from <md>` |
+| Verify existing authorization | `auth-check [--path /open-apis/...]` |
+| Preview old temporary documents | `cleanup-temps [--include-legacy]` |
+| Delete the reviewed temporary documents | `cleanup-temps --apply [--include-legacy]` |
 
-## Invocation
+`read` prints Markdown; other operations print JSON. Exit codes: 0 success, 1 general error, 2 authorization, 3 URL, 4 import, 5 rollback. Inspect warnings and read back changed blocks before reporting completion.
 
-Use the Bash tool to call the CLI directly. Examples:
+## Recover authorization first
 
-```bash
-~/.claude/skills/feishu/bin/feishu write https://yourdomain.feishu.cn/wiki/YOUR_WIKI_TOKEN --from /path/to/your/fixture.md
+1. On an expired or invalid Lark MCP token, run `bin/feishu auth-check`. This uses the existing login and renews it when needed; it prints no identity or credentials.
+2. For a particular resource, pass a read-only OpenAPI path, for example `/open-apis/bitable/v1/apps/<app-token>/tables`. The command verifies access without printing the response body.
+3. Retry the MCP read once. If that process still has stale state, continue through `FeishuClient.from_local_auth()` using the same authorized account. A newly started user-mode Lark MCP process needs `--oauth` to load and renew its cached login. Do not restart the user's app or widen scopes silently.
+4. Ask for user intervention only when renewal fails, the intended cached account is ambiguous, or additional login/consent is required. Never request pasted content merely because the first MCP call failed.
+
+`load_token()` serializes local refreshes, updates nested refresh metadata and `localTokens` references, and refuses to choose between ambiguous logins. Set `FEISHU_APP_ID` when multiple apps are configured. Do not print tokens, decrypted storage, or OAuth response bodies.
+
+The authenticated API client retries a confirmed expired-user-token rejection once. Permission errors and unsupported identity types are not refreshed. Multipart uploads and uncertain write failures are not automatically replayed.
+
+For Base/Sheets, prefer connected Lark tools. If they lack the operation or have stale authorization, use the shared Python client with the service's documented endpoints:
+
+```python
+from feishu_skill.api import FeishuClient
+client = FeishuClient.from_local_auth()
+data = client.get("/open-apis/bitable/v1/apps/<app-token>/tables", page_size=100)
 ```
 
-```bash
-~/.claude/skills/feishu/bin/feishu read https://yourdomain.feishu.cn/docx/YOUR_DOCX_TOKEN
-```
+The package must be importable from the installed skill directory. Base/Sheet content is not handled by the Markdown-to-docx converter. Preserve exact tables, ranges and fields, snapshot the targeted data before mutations, and refetch the affected records or cells afterward. IM messaging remains a separate Lark workflow and requires explicit send authorization.
 
-```bash
-~/.claude/skills/feishu/bin/feishu new --title "Genesis Day timeline" --from /tmp/schedule.md
-```
+## Preserve existing work
 
-```bash
-~/.claude/skills/feishu/bin/feishu mermaid https://yourdomain.feishu.cn/wiki/ABC --after abcdef123 --source "flowchart LR\n  A --> B"
-```
+- Use block-level edits for existing documents. Full replacement destroys block identities, comments, image bindings and references. Use `write` only for an empty document or an explicit full rewrite.
+- Read the affected blocks again immediately before mutation and compare with the snapshot. The CLI has no complete cross-user concurrency protection; stop if another edit overlaps the target.
+- Snapshots do not guarantee lossless recovery. `restore` validates its target tree before deletion; image bindings and unsupported blocks can still need manual repair. Report the actual diff, warnings, document link and recovery snapshot after a destructive edit.
+- Readback must verify content and preserved hierarchy. API success alone does not establish visual rendering; inspect the preview when layout or images matter and the user has authorized opening it.
+- Automatic cleanup deletes only the temporary document created by that operation. Global cleanup is explicit, previews by default, and only selects exact skill temp names older than 24 hours. It skips unknown ages and non-document files.
+- Keep temporary local artifacts in the user's designated output directory. Keep snapshots, tokens, private fixtures and cached folder references out of commits.
 
-```bash
-~/.claude/skills/feishu/bin/feishu restore https://yourdomain.feishu.cn/wiki/ABC --snapshot 2026-04-10T20-45-12Z
-```
+## Rich content
 
-Parse the JSON from stdout. On non-zero exit, read stderr for the error message.
+- Native Mermaid uses block type 40, component `blk_631fefbbae02400430b8f9f4`, and a JSON record containing `data`, `theme`, `view`. See [block-reference.md](block-reference.md). Refetch the created block and verify both the component ID and record. Mermaid source is not sent to public rendering services.
+- Table widths use content measurements at creation time, with a 732 px target and 100 px minimum per column. Existing non-uniform widths are preserved. Update existing table properties only when requested.
+- Local images must be uploaded after block creation with `parent_node=<image-block-id>`, then bound by `replace_image`. Refetch the binding and check the actual preview before claiming visual verification.
+- Markdown import/readback is best-effort. Merged cells, complex embedded blocks, footnotes and HTML may not round-trip. Preserve unsupported existing content through scoped edits.
 
-## Output format
-
-- **Success:** JSON document on stdout, exit code 0. Common fields: `ok`, `url`, `doc_id`, `snapshot_id`, `snapshot_path`, `blocks_created`, `blocks_appended`, `blocks_inserted`, `images_uploaded`, `mermaids_converted`, `block_id`.
-- **`read`:** emits raw markdown on stdout (not JSON), exit code 0.
-- **Errors:** human-readable message on stderr; structured exit codes:
-  - `2` — auth failure (token expired or missing scopes)
-  - `3` — URL parse failure (not a recognizable Feishu URL)
-  - `4` — import task failure (Feishu rejected the markdown)
-  - `5` — mid-batch failure, rollback triggered from snapshot
-  - `1` — generic error
-
-## Known limitations (v1)
-
-- **Docx only.** No Bitable, Sheet, Mindnote, or Board support.
-- **No concurrent edit detection.** If a collaborator edited the doc between read and write, the write will overwrite their change. Always snapshot first; restore if needed.
-- **Read is best-effort.** Round-tripping (`read` → `write`) may drop some formatting edge cases. Do not rely on read output being byte-identical.
-- **Merged table cells are stripped on create.** Feishu's API rejects `merge_info` on creation; cells are flattened.
-- **Footnotes, definition lists, exotic HTML passthrough** are degraded to plain text.
-- **No Lark IM messaging** — use the existing `lark` MCP preset for chats.
-
-## Critical rules
-
-- **IMPORTANT:** Every destructive operation (`write`, `patch`, `restore`) auto-snapshots the target doc before making any change. Snapshots live at `~/.claude/skills/feishu/snapshots/<doc_id>/<iso-timestamp>.json`. If a write fails mid-batch, the CLI auto-rolls back from the snapshot.
-- **IMPORTANT:** URL resolution handles both `feishu.cn/docx/<docx_id>` and `feishu.cn/wiki/<node_token>` forms. Wiki URLs are resolved to their underlying docx via `wiki.v2.space.getNode` before any operation.
-- **IMPORTANT:** Mermaid code fences are converted to **native editable AddOn blocks** (block_type 40, `component_type_id: blk_mermaid`), never rasterized images. This lets David tweak diagrams in Feishu without coming back to Claude. If the AddOn create fails for a specific diagram, the CLI falls back to a plain Code block with language=Markdown and emits a warning.
-- **IMPORTANT:** Auth uses the cached `lark-mcp` OAuth token decrypted from `~/Library/Application Support/lark-mcp-nodejs/storage.json`. On auth failure, tell the user to run `lark-mcp login` with the documented scopes (see `reference_lark_mcp.md` in memory).
-- **IMPORTANT:** Never write intermediate `.md` files to `~/` as a side effect of a Feishu operation. The canonical source is the Feishu doc itself.
-- **IMPORTANT:** After every destructive operation, confirm success by parsing the JSON result and reporting the snapshot path and URL back to the user — so rollback is always one command away.
+See [README.md](README.md) for installation, OAuth setup, diagnostics and tests. [spec.md](spec.md) records the original design; current code and this skill take precedence over its historical behavior.

@@ -20,7 +20,7 @@ from typing import Any, Dict, List, Optional
 
 from .doc_reader import list_all_blocks
 
-SNAPSHOT_ROOT = Path(os.path.expanduser("~/.claude/skills/feishu/snapshots"))
+SNAPSHOT_ROOT = Path(os.path.expanduser("~/.agents/skills/feishu/snapshots"))
 LOCK_STALE_SECONDS = 5 * 60
 
 
@@ -166,23 +166,66 @@ def release_lock(doc_id: str) -> None:
 
 # ---------- restore ----------
 
-def restore(client, doc_id: str, snapshot_path: str) -> Dict[str, Any]:
-    """Restore a doc to a snapshot state.
+def _prepare_restore(target: dict, doc_id: str) -> list:
+    """Validate the complete snapshot tree and prepare all create payloads."""
+    from .fixups import strip_block
+    from .md_parser import split_batches
 
-    1. Take a safety snapshot first
-    2. Read target snapshot JSON
-    3. Delete current children
-    4. Recreate via descendant.create with fixups + batching
+    if not isinstance(target, dict):
+        raise ValueError("snapshot must contain a JSON object")
+    if target.get("doc_id") and target["doc_id"] != doc_id:
+        raise ValueError("snapshot doc_id does not match the restore target")
+    blocks = target.get("blocks")
+    if not isinstance(blocks, list):
+        raise ValueError("snapshot blocks must be a list")
+    by_id: Dict[str, dict] = {}
+    for block in blocks:
+        if not isinstance(block, dict) or not isinstance(block.get("block_id"), str) or not block["block_id"]:
+            raise ValueError("snapshot contains a block without a valid ID")
+        bid = block["block_id"]
+        if bid in by_id:
+            raise ValueError(f"snapshot contains duplicate block ID {bid}")
+        children = block.get("children", [])
+        if children is None:
+            children = []
+        if not isinstance(children, list) or any(not isinstance(cid, str) or not cid for cid in children):
+            raise ValueError(f"snapshot block {bid} has invalid children")
+        by_id[bid] = block
+
+    roots = [block for block in blocks if block.get("block_type") == 1]
+    if len(roots) != 1:
+        raise ValueError("snapshot must contain exactly one root Page block")
+    root = roots[0]
+    seen: set = {root["block_id"]}
+    ordered: List[dict] = []
+    stack = list(reversed(root.get("children") or []))
+    while stack:
+        bid = stack.pop()
+        if bid not in by_id:
+            raise ValueError(f"snapshot references missing child {bid}")
+        if bid in seen:
+            raise ValueError(f"snapshot contains a cycle or repeated child {bid}")
+        seen.add(bid)
+        block = by_id[bid]
+        ordered.append(block)
+        stack.extend(reversed(block.get("children") or []))
+    if seen != set(by_id):
+        raise ValueError("snapshot contains blocks unreachable from the root")
+
+    descendants = [strip_block(block) for block in ordered]
+    batches = split_batches(list(root.get("children") or []), descendants, max_per_batch=900)
+    if any(len(batch_desc) > 900 for _, batch_desc in batches):
+        raise ValueError("snapshot has a subtree exceeding the create batch limit")
+    return batches
+
+
+def restore(client, doc_id: str, snapshot_path: str) -> Dict[str, Any]:
+    """Validate the target snapshot before touching the current document.
+
+    Once validation passes, keep a safety snapshot, delete current children,
+    and recreate the prepared tree. API failures during recreation can still
+    leave a partial document; a snapshot does not guarantee full fidelity.
     """
-    # Lazy imports to avoid circular / missing modules at import time
-    from .fixups import strip_block  # type: ignore
-    try:
-        from .md_parser import split_batches  # type: ignore
-    except Exception:
-        # Fallback batcher
-        def split_batches(descendants, max_size=900):
-            for i in range(0, len(descendants), max_size):
-                yield descendants[i : i + max_size]
 
     snapshot_path = os.path.abspath(os.path.expanduser(snapshot_path))
     if not os.path.isfile(snapshot_path):
@@ -191,11 +234,7 @@ def restore(client, doc_id: str, snapshot_path: str) -> Dict[str, Any]:
     with open(snapshot_path, "r", encoding="utf-8") as fh:
         target = json.load(fh)
 
-    target_blocks = target.get("blocks") or []
-    if target.get("doc_id") and target["doc_id"] != doc_id:
-        raise ValueError(
-            f"snapshot doc_id {target['doc_id']!r} does not match target {doc_id!r}"
-        )
+    batches = _prepare_restore(target, doc_id)
 
     # Safety snapshot
     safety_path = snapshot(client, doc_id)
@@ -227,90 +266,21 @@ def restore(client, doc_id: str, snapshot_path: str) -> Dict[str, Any]:
             },
         )
 
-    # Build descendants from target snapshot: skip the page itself, include its descendants
-    target_root = next((b for b in target_blocks if b.get("block_type") == 1), None)
-    if not target_root:
-        raise RuntimeError("snapshot has no root Page block")
-
-    target_root_id = target_root.get("block_id")
-    target_root_children = target_root.get("children") or []
-
-    # Collect descendants (all blocks reachable from root, excluding root)
-    by_id = {b["block_id"]: b for b in target_blocks if b.get("block_id")}
-    ordered: List[Dict[str, Any]] = []
-    seen: set = set()
-
-    def _walk(bid: str) -> None:
-        if bid in seen or bid not in by_id:
-            return
-        seen.add(bid)
-        b = by_id[bid]
-        ordered.append(b)
-        for cid in b.get("children") or []:
-            _walk(cid)
-
-    for cid in target_root_children:
-        _walk(cid)
-
-    # Strip non-creatable fields from each block
-    descendants = [strip_block(b) for b in ordered]
-
     # Post the descendants in batches under the root
     create_path = (
         f"/open-apis/docx/v1/documents/{doc_id}/blocks/{root_id}/descendant"
     )
     total_created = 0
-    # Initial index is 0; after each batch, child_index advances by the number
-    # of DIRECT children added (not total descendants). We know the direct
-    # children are target_root_children — split those and keep descendants
-    # grouped to their sub-trees.
-
-    # Simpler: build per-direct-child descendant groups
-    direct_groups: List[List[Dict[str, Any]]] = []
-    for cid in target_root_children:
-        group: List[Dict[str, Any]] = []
-        local_seen: set = set()
-
-        def _collect(bid: str) -> None:
-            if bid in local_seen or bid not in by_id:
-                return
-            local_seen.add(bid)
-            group.append(strip_block(by_id[bid]))
-            for sub in by_id[bid].get("children") or []:
-                _collect(sub)
-
-        _collect(cid)
-        direct_groups.append(group)
-
-    # Now batch the groups — accumulate groups until the size exceeds limit
-    cur_batch: List[Dict[str, Any]] = []
-    cur_children_ids: List[str] = []
     child_index = 0
-
-    def _flush(batch: List[Dict[str, Any]], child_ids: List[str], idx: int) -> None:
-        nonlocal total_created
-        if not batch:
-            return
+    for child_ids, batch in batches:
         body = {
-            "index": idx,
+            "index": child_index,
             "children_id": child_ids,
             "descendants": batch,
         }
         client.post(create_path, json=body)
         total_created += len(batch)
-
-    for group in direct_groups:
-        if len(cur_batch) + len(group) > 900 and cur_batch:
-            _flush(cur_batch, cur_children_ids, child_index)
-            child_index += len(cur_children_ids)
-            cur_batch = []
-            cur_children_ids = []
-        cur_batch.extend(group)
-        # The first block in the group is the direct child
-        if group:
-            cur_children_ids.append(group[0]["block_id"])
-
-    _flush(cur_batch, cur_children_ids, child_index)
+        child_index += len(child_ids)
 
     return {
         "ok": True,

@@ -7,18 +7,10 @@ Tested against `yourdomain.feishu.cn` on 2026-04-10 with user OAuth token.
 
 ---
 
-## 1. Mermaid support — VERDICT: AddOn (block_type 40), `blk_mermaid` component
+## 1. Native Mermaid AddOn
 
-Tested four candidates against `POST /docx/v1/documents/:id/blocks/:id/descendant`:
-
-| Approach | Result |
-|---|---|
-| Markdown import of ` ```mermaid ` fenced block | Becomes a plain **Code block (type 14)** with no language set. NOT auto-converted. |
-| `block_type: 21` (Diagram) with `diagram.diagram_type: "mermaid"` | `9499 Invalid parameter type in json: diagram_type` |
-| `block_type: 21` (Diagram) with `diagram.diagram_type: 1/2/3` (int) | `1770029 block not support to create` |
-| **`block_type: 40` (AddOn) `add_ons.component_type_id: "blk_mermaid"` `record: '{"code":"<mermaid src>"}'`** | **`code: 0` SUCCESS — block created and listed back with content intact** |
-
-### Working create body
+Use `block_type: 40` with component `blk_631fefbbae02400430b8f9f4`.
+Both the Markdown importer pipeline and the standalone `mermaid` command use this schema:
 
 ```json
 {
@@ -28,21 +20,19 @@ Tested four candidates against `POST /docx/v1/documents/:id/blocks/:id/descendan
     "block_id": "tmp_mermaid_1",
     "block_type": 40,
     "add_ons": {
-      "component_type_id": "blk_mermaid",
-      "record": "{\"code\":\"flowchart LR\\n  A --> B\\n  B --> C\"}"
+      "component_type_id": "blk_631fefbbae02400430b8f9f4",
+      "record": "{\"data\":\"flowchart LR\\n  A --> B\",\"theme\":\"default\",\"view\":\"chart\"}"
     }
   }]
 }
 ```
 
-Key facts:
-- `record` is a **JSON-encoded string** (not a nested object). Inside it: `{"code": "<mermaid source>"}`.
-- Source is stored as **plain text**, not rasterized. The user can edit it inline in the Feishu UI.
-- `component_id` is server-assigned (return value), do NOT set on create.
-- The bare `add_ons: {component_type_id: "blk_mermaid"}` (no record) also creates successfully — round-trips as `record: "null"` (literal string). Use this for an empty placeholder; otherwise always pass `record`.
-- Test doc: https://yourdomain.feishu.cn/docx/EXAMPLE_DOCX_TOKEN (2 mermaid AddOns visible). Visually verify if the user reports rendering issues — `blk_mermaid` is the public component_type_id Feishu uses for the native Mermaid AddOn shipped 2024-25.
-
-> Recommendation: replace the `kroki → upload PNG → image block (27)` mermaid path in `lark_replace_doc.py` with `block_type 40 + blk_mermaid` for editable diagrams. Keep the kroki fallback for environments where the AddOn fails to render.
+- `record` is a JSON-encoded string containing `data`, `theme`, and `view`.
+- The source remains editable. No diagram text is sent to a public image-rendering service.
+- `component_id` is server-assigned; omit it on create.
+- Resolve the created ID from `block_id_relations`, then fetch the block and verify its type, component ID, and all three record values. API acceptance alone does not prove UI rendering.
+- The old `blk_mermaid` component with `record.code` may be accepted by the API without rendering. The reader understands this legacy schema; new writes use the schema above.
+- Imported Mermaid fences initially become Code blocks (type 14); the parser converts them before creating target blocks. Unsupported native blocks fail visibly rather than silently becoming public-service PNGs.
 
 ---
 
@@ -74,12 +64,12 @@ Key facts:
 | 24 | Grid | (none, columns) | `grid.column_size: int` | Container; children must be type 25 (GridColumn). |
 | 25 | GridColumn | (none) | `grid_column: {}` | Lives only inside a Grid. |
 | 26 | Iframe | (HTML iframe) | `iframe.component: {iframe_type: int, url: string}` | iframe_type 1=Bilibili, 8=Figma, 99=Other. |
-| 27 | Image | `![](url)` | `image: {}` (empty on create) | **The `token` is set via a separate flow:** create empty image block → upload via `drive/v1/medias/upload_all` with `parent_type=docx_image`, `parent_node=<doc_id>` → patch the block with `image.token` + optional `width`/`height`/`align`/`caption`. The current `lark_replace_doc.py` cheats by setting `image.token` directly on create and it works because the upload happened first with the same parent_node. |
-| 31 | Table | `\| a \| b \|` | `table.property: {row_size: int, column_size: int}` | `column_width`, `header_row`, `header_column` optional. **`merge_info` is in the schema but is REJECTED in practice — strip it (see Gotchas).** Children must be type 32 (TableCell), exactly `row_size * column_size` of them, in row-major order. |
+| 27 | Image | `![](url)` | `image: {}` (empty on create) | Create the empty block, upload with `parent_type=docx_image` and `parent_node=<created_block_id>`, then patch `replace_image.token`. See §3. |
+| 31 | Table | `\| a \| b \|` | `table.property: {row_size: int, column_size: int}` | `column_width`, `header_row`, `header_column` optional. `column_width` is honoured on `descendant.create` (verified 2026-10-12 — the array lands verbatim); the importer itself always returns an equal split of ~732px with a 100px floor, which `feishu_skill/table_width.py` replaces. **`merge_info` is in the schema but is REJECTED in practice — strip it (see Gotchas).** Children must be type 32 (TableCell), exactly `row_size * column_size` of them, in row-major order. |
 | 32 | TableCell | (none) | `table_cell: {}` | Children inside are Text blocks (type 2) for the cell content. |
 | 33 | View | (none) | `view: {}` | Synced-block view container. Skip for MD port. |
 | 34 | QuoteContainer | `>` (multi-line) | `quote_container: {}` | Container; children are normal blocks (Text, Code, etc.). Use this for multi-paragraph quotes instead of type 15. |
-| 40 | AddOns | (mermaid, see §1) | `add_ons.component_type_id: string` | `record` is a JSON string (the addon's payload). Other component_type_ids may exist for other native widgets — `blk_mermaid` is the only one verified here. |
+| 40 | AddOns | (mermaid, see §1) | `add_ons.component_type_id: string` | `record` is a JSON string (the addon's payload). Mermaid uses `blk_631fefbbae02400430b8f9f4` with the record schema in §1. |
 | 48 | LinkPreview | bare URL line | `link_preview: {url: string, url_type: "MessageLink"\|"Undefined"}` | Native link unfurl. For ordinary `[text](url)` use a text run with `link.url`. |
 
 ### Block types with NO markdown equivalent (do not handle)
@@ -92,53 +82,23 @@ These exist in the enum but a markdown porter should not emit them. List as no-o
 
 ## 3. Image upload flow
 
-```mermaid
-sequenceDiagram
-  Skill->>Drive: POST /drive/v1/medias/upload_all
-  Note over Skill,Drive: parent_type=docx_image<br/>parent_node=<target_doc_id><br/>extra={"drive_route_token":"<target_doc_id>"}
-  Drive-->>Skill: {file_token}
-  Skill->>Docx: POST /docx/.../descendant
-  Note over Skill,Docx: block_type=27,<br/>image: {token, width, height, scale}
-  Docx-->>Skill: {block_id}
-```
+1. Create `{ "block_type": 27, "image": {} }` through descendant.create.
+2. Resolve its assigned block ID from `block_id_relations`.
+3. Upload bytes to `POST /open-apis/drive/v1/medias/upload_all` with these multipart fields:
 
-### Upload endpoint
-- `POST https://open.feishu.cn/open-apis/drive/v1/medias/upload_all`
-- multipart/form-data fields:
-  - `file_name` (string) — basename
-  - `parent_type` = `"docx_image"`
-  - `parent_node` = the **target docx_id** (NOT the temp doc)
-  - `size` = byte length
-  - `file` = file bytes with mime (e.g. `image/png`)
-  - `extra` = `'{"drive_route_token":"<target_docx_id>"}'` — **required** when `parent_type=docx_image`
-- Response: `data.file_token`
+| Field | Value |
+|---|---|
+| `file_name` | File basename |
+| `parent_type` | `docx_image` |
+| `parent_node` | Created image block ID |
+| `size` | Byte length |
+| `file` | Image bytes and MIME type |
+| `extra` | JSON string `{"drive_route_token":"<target_docx_id>"}` |
 
-### Constructing the image block
+4. Take `data.file_token` from the upload response and call `PATCH /open-apis/docx/v1/documents/:doc_id/blocks/:block_id` with `{ "replace_image": { "token": "<file_token>" } }`.
+5. Fetch the affected block to check the token binding, then inspect the Feishu preview when rendering matters.
 
-```json
-{
-  "block_type": 27,
-  "image": {
-    "token": "<file_token from upload>",
-    "width": 800,
-    "height": 600,
-    "scale": 1,
-    "align": 1,
-    "caption": {"content": "optional caption"}
-  }
-}
-```
-
-- **`token` is required** for the image to render (otherwise you get a placeholder).
-- `width`/`height` are **optional** — Feishu will infer them if omitted, but supplying them prevents reflow on first load. For PNGs, parse the IHDR (`png_dims()` in `lark_replace_doc.py`).
-- `scale` defaults to 1; values <1 shrink.
-- `align`: 1=Left, 2=Center, 3=Right.
-- `caption.content` is optional plain text shown below the image.
-
-### Strict-flow alternative (if direct `token` on create fails)
-1. Create empty `{block_type: 27, image: {}}` and grab the returned `block_id`.
-2. PATCH the block: `POST /docx/v1/documents/:doc_id/blocks/:block_id` with `{replace_image: {token: "..."}}` (note the `replace_image` action, not `image`).
-3. Use this if the descendant flow rejects `image.token` on create. Current production script does NOT need this — direct create works because upload already pinned the token to the same `parent_node`.
+An API response or stored token verifies only the upload/binding layer. It does not establish that the image renders in the document. Upload media for the target block; do not reuse tokens owned by the temporary import document.
 
 ---
 
@@ -219,8 +179,8 @@ To mix styles within one paragraph, emit multiple `text_run` elements in the sam
 | `table.cells` | yes (array of TableCell block_ids) | NO — error 1770003 / parameter error | Strip; child cells go in the `descendants` array as separate blocks. |
 | `table.property.merge_info` | yes (when cells were merged in the UI) | NO — listed in zod schema but the API rejects it on create. Confirmed by current `lark_replace_doc.py` workaround at line 207-208 | Strip. Merging cells must be done via a separate `documentBlock.patch` after create. |
 | `block_type: 21` (Diagram) | yes (when present in source) | NO — `1770029 block not support to create` regardless of payload shape | Convert to AddOn 40 (mermaid) or to image (27). |
-| `code.style.language: <Mermaid>` | n/a | NO — Mermaid not in language enum | Use AddOn 40 + `blk_mermaid` (see §1). |
-| `image.token` set on create with token from a DIFFERENT parent_node | n/a | rejects (cross-doc tokens are scoped) | Always upload with `parent_node=<target_doc>`, never the temp doc. |
+| `code.style.language: <Mermaid>` | n/a | NO — Mermaid not in language enum | Use AddOn 40 + `blk_631fefbbae02400430b8f9f4` (see §1). |
+| `image.token` set on create with token from a DIFFERENT parent_node | n/a | rejects (cross-doc tokens are scoped) | Upload with `parent_node=<created_image_block_id>` and the target doc in `extra.drive_route_token`. |
 | `text_element_style` with `bold:false`, `italic:false`, etc. (defaults) | listed endpoint returns these explicitly | accepted but bloats payload | Optional cleanup: strip falsy default styles to halve payload size. |
 | `add_ons.component_id` set on create | yes (server-populated) | accepted but ignored — server reassigns | Don't set; let server populate. |
 | `add_ons.record: "null"` (string) | yes (when no record set) | accepted | Cosmetic; if stripped, record stays null. |
@@ -252,16 +212,16 @@ To mix styles within one paragraph, emit multiple `text_run` elements in the sam
 // Divider
 {"block_type": 22, "divider": {}}
 
-// Image (token from prior upload)
-{"block_type": 27, "image": {"token": "boxXYZ", "width": 800, "height": 600, "scale": 1}}
+// Image placeholder (upload and bind after creation; see §3)
+{"block_type": 27, "image": {}}
 
 // Table 2x2 (parent only — must also send 4 TableCell descendants as children)
 {"block_type": 31, "table": {"property": {"row_size": 2, "column_size": 2, "header_row": true}}}
 
 // Mermaid diagram (AddOn) — see §1
 {"block_type": 40, "add_ons": {
-  "component_type_id": "blk_mermaid",
-  "record": "{\"code\":\"flowchart LR\\n  A --> B\"}"
+  "component_type_id": "blk_631fefbbae02400430b8f9f4",
+  "record": "{\"data\":\"flowchart LR\\n  A --> B\",\"theme\":\"default\",\"view\":\"chart\"}"
 }}
 
 // Quote container (children = normal blocks)

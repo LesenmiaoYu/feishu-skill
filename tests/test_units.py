@@ -8,12 +8,12 @@ Does not hit the Feishu API. Covers:
   - doc_reader.block_elements_to_md (text element style -> markdown)
 
 Run with:
-    python3 ~/.claude/skills/feishu/tests/test_units.py
+    python3 ~/.agents/skills/feishu/tests/test_units.py
 """
 import sys
 from pathlib import Path
 
-SKILL_ROOT = Path.home() / ".claude/skills/feishu"
+SKILL_ROOT = Path.home() / ".agents/skills/feishu"
 sys.path.insert(0, str(SKILL_ROOT))
 
 _FAILURES = []
@@ -304,6 +304,126 @@ def test_block_elements_link():
 
 
 # ---------------------------------------------------------------------------
+# table_width — content-proportional column widths
+# ---------------------------------------------------------------------------
+
+def _table_block(rows, *, tid="tbl1"):
+    """Build a (table block, by_id) pair from a list of row lists."""
+    nrows = len(rows)
+    ncols = len(rows[0])
+    by_id = {}
+    cell_ids = []
+    for r, row in enumerate(rows):
+        for c, text in enumerate(row):
+            cid = f"cell-{r}-{c}"
+            tid_text = f"text-{r}-{c}"
+            by_id[cid] = {
+                "block_id": cid,
+                "block_type": 32,
+                "table_cell": {},
+                "children": [tid_text],
+            }
+            by_id[tid_text] = {
+                "block_id": tid_text,
+                "block_type": 2,
+                "text": {"elements": [{"text_run": {"content": text}}]},
+            }
+            cell_ids.append(cid)
+    table = {
+        "block_id": tid,
+        "block_type": 31,
+        "children": cell_ids,
+        "table": {
+            "property": {
+                "row_size": nrows,
+                "column_size": ncols,
+                "column_width": [732 // ncols] * ncols,
+            }
+        },
+    }
+    by_id[tid] = table
+    return table, by_id
+
+
+def test_display_units_cjk_counts_double():
+    from feishu_skill import table_width
+    assert table_width.display_units("abc") == 3
+    assert table_width.display_units("编号") == 4
+    assert table_width.display_units("I1 编号") == 7
+
+
+def test_column_widths_short_column_collapses():
+    from feishu_skill import table_width
+    cols = [
+        ["编号", "I1", "I2", "I3"],
+        ["不统一在哪", "ValidateIcon 比产品意图严，拒绝掉这些合法形状" * 2,
+         "同一条规则在两个文件里各写一份", "提示文案与上传路径不一致"],
+        ["处置", "前端按 ParseIcon 实现", "画布改用 icon.ts", "两处共用同一句"],
+    ]
+    w = table_width.compute_column_widths(cols)
+    assert sum(w) == 732, f"widths must span the page: {w}"
+    assert w[0] == table_width.MIN_WIDTH, f"id column should collapse to the floor: {w}"
+    assert w[1] > w[2] > w[0], f"prose column should take the most: {w}"
+
+
+def test_column_widths_never_below_floor():
+    from feishu_skill import table_width
+    cols = [["a", "b"], ["x" * 400, "y" * 400], ["c", "d"]]
+    w = table_width.compute_column_widths(cols)
+    assert min(w) >= table_width.MIN_WIDTH, f"floor violated: {w}"
+    assert sum(w) == 732
+
+
+def test_column_widths_even_content_stays_even():
+    from feishu_skill import table_width
+    cols = [["A", "1", "2"], ["B", "3", "4"], ["C", "5", "6"]]
+    w = table_width.compute_column_widths(cols)
+    assert len(set(w)) == 1, f"equal content should keep equal widths: {w}"
+
+
+def test_column_widths_too_many_columns_stay_at_floor():
+    from feishu_skill import table_width
+    cols = [[f"c{i}", f"v{i}"] for i in range(8)]
+    w = table_width.compute_column_widths(cols)
+    assert w == [table_width.MIN_WIDTH] * 8, f"8 columns have nothing to share: {w}"
+
+
+def test_apply_table_widths_rewrites_importer_default():
+    from feishu_skill import table_width
+    table, by_id = _table_block([
+        ["编号", "不统一在哪", "处置"],
+        ["I1", "ValidateIcon 比产品意图严，拒绝掉 3x2、3x3、2 像素厚的 L 形", "前端按 ParseIcon 实现"],
+        ["I2", "同一条规则在 DrawTool.vue 和 icon.ts 里各写一份，日后必然漂", "画布改用 icon.ts"],
+    ])
+    warnings = []
+    n = table_width.apply_table_widths([table], by_id, warnings)
+    assert n == 1, "one table should have been resized"
+    assert warnings == [], f"unexpected warnings: {warnings}"
+    w = table["table"]["property"]["column_width"]
+    assert len(set(w)) > 1, f"widths should no longer be uniform: {w}"
+    assert table["table"]["property"]["row_size"] == 3, "row_size must survive"
+
+
+def test_apply_table_widths_leaves_hand_tuned_table_alone():
+    from feishu_skill import table_width
+    table, by_id = _table_block([["编号", "说明", "处置"], ["I1", "很长很长的一段说明文字", "改掉"]])
+    table["table"]["property"]["column_width"] = [120, 400, 212]
+    n = table_width.apply_table_widths([table], by_id, [])
+    assert n == 0, "non-uniform widths mean a human set them — leave them"
+    assert table["table"]["property"]["column_width"] == [120, 400, 212]
+
+
+def test_apply_table_widths_warns_on_cell_count_mismatch():
+    from feishu_skill import table_width
+    table, by_id = _table_block([["a", "b", "c"], ["d", "e", "f"]])
+    table["children"] = table["children"][:-1]
+    warnings = []
+    n = table_width.apply_table_widths([table], by_id, warnings)
+    assert n == 0
+    assert len(warnings) == 1 and "column widths left" in warnings[0], warnings
+
+
+# ---------------------------------------------------------------------------
 # runner
 # ---------------------------------------------------------------------------
 
@@ -331,6 +451,14 @@ if __name__ == "__main__":
         ("block_elements_to_md: inline code", test_block_elements_inline_code),
         ("block_elements_to_md: strikethrough", test_block_elements_strikethrough),
         ("block_elements_to_md: link", test_block_elements_link),
+        ("display_units: CJK counts double", test_display_units_cjk_counts_double),
+        ("column_widths: short column collapses", test_column_widths_short_column_collapses),
+        ("column_widths: never below floor", test_column_widths_never_below_floor),
+        ("column_widths: even content stays even", test_column_widths_even_content_stays_even),
+        ("column_widths: 8 columns stay at floor", test_column_widths_too_many_columns_stay_at_floor),
+        ("apply_table_widths: rewrites importer default", test_apply_table_widths_rewrites_importer_default),
+        ("apply_table_widths: leaves hand-tuned table alone", test_apply_table_widths_leaves_hand_tuned_table_alone),
+        ("apply_table_widths: warns on cell count mismatch", test_apply_table_widths_warns_on_cell_count_mismatch),
     ]
     for name, fn in tests:
         _safe(name, fn)

@@ -11,7 +11,7 @@ from __future__ import annotations
 import logging
 import time
 import warnings
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 warnings.filterwarnings("ignore", message="urllib3 v2 only supports OpenSSL")
 
@@ -61,12 +61,30 @@ class FeishuClient:
     raise :class:`FeishuAPIError` on any non-zero ``code``.
     """
 
-    def __init__(self, token: str, base: str = DEFAULT_BASE):
+    def __init__(self, token: str, base: str = DEFAULT_BASE, *, token_refresh: Callable[[str], str] | None = None):
         if not token:
             raise ValueError("FeishuClient requires a non-empty token")
         self.token = token
         self.base = base.rstrip("/")
         self._session = requests.Session()
+        self._token_refresh = token_refresh
+
+    @classmethod
+    def from_local_auth(cls, app_id: str | None = None, base: str = DEFAULT_BASE):
+        """Use the cached login and renew once if the API rejects its token."""
+        from .auth import load_token, _read_storage, _entry_app_id, FeishuAuthError
+        token = load_token(app_id)
+        selected_app = app_id or _os.environ.get("FEISHU_APP_ID")
+        if not selected_app:
+            obj, _ = _read_storage()
+            selected_app = _entry_app_id((obj.get("tokens") or {}).get(token) or {})
+            if not selected_app:
+                raise FeishuAuthError(
+                    "Cached login changed while creating the API client; "
+                    "retry so the intended app can be selected safely."
+                )
+        return cls(token, base, token_refresh=lambda rejected: load_token(
+            selected_app, rejected_token=rejected))
 
     # ---------- internals ----------
 
@@ -85,6 +103,7 @@ class FeishuClient:
         json: Any = None,
         files: Any = None,
         timeout: int = DEFAULT_TIMEOUT,
+        _auth_retried: bool = False,
     ) -> Dict[str, Any]:
         if not path.startswith("/"):
             path = "/" + path
@@ -107,7 +126,7 @@ class FeishuClient:
                 )
             except requests.RequestException as e:
                 last_exc = e
-                if attempt < MAX_RETRIES:
+                if method == "GET" and attempt < MAX_RETRIES:
                     time.sleep(RETRY_BACKOFF * (2 ** (attempt - 1)))
                     continue
                 raise FeishuAPIError(
@@ -117,7 +136,7 @@ class FeishuClient:
                 ) from e
 
             # Retry transient 5xx / 429.
-            if r.status_code in (429, 500, 502, 503, 504) and attempt < MAX_RETRIES:
+            if method == "GET" and r.status_code in (429, 500, 502, 503, 504) and attempt < MAX_RETRIES:
                 log.debug(
                     "retrying %s %s (HTTP %s, attempt %s)",
                     method,
@@ -140,10 +159,16 @@ class FeishuClient:
                 )
 
             code = body.get("code", 0)
-            if code != 0:
+            msg = body.get("msg") or body.get("error") or "unknown error"
+            expired = code == 99991677 or (code == 99991668 and "invalid access token" in str(msg).lower())
+            if expired and self._token_refresh and not _auth_retried and files is None:
+                self.token = self._token_refresh(self.token)
+                return self._request(method, path, params=params, json=json,
+                                     timeout=timeout, _auth_retried=True)
+            if code != 0 or r.status_code >= 400:
                 raise FeishuAPIError(
-                    code=code,
-                    msg=body.get("msg") or body.get("error") or "unknown error",
+                    code=code or r.status_code,
+                    msg=msg,
                     log_id=log_id,
                     path=path,
                 )

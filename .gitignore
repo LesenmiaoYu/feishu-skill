@@ -31,3 +31,5 @@ tests/fixtures/*-private.md
 # Local config overrides
 .env
 .env.local
+.temp_folder_token
+.venv/

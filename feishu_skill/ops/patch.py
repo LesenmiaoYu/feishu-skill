@@ -55,25 +55,20 @@ def patch(
     # Build a fresh text-body payload. We replace the entire elements array
     # with a single unstyled text_run — preserving styling on a patch is not
     # in v1 scope.
-    new_body = {
-        "elements": [
-            {
-                "text_run": {
-                    "content": content,
-                    "text_element_style": {},
-                }
-            }
-        ],
-        "style": {},
-    }
-
     body: dict[str, Any] = {
         "requests": [
             {
+                "block_id": block_id,
                 "update_text_elements": {
-                    "block_id": block_id,
-                    f"{field}": new_body,
-                }
+                    "elements": [
+                        {
+                            "text_run": {
+                                "content": content,
+                                "text_element_style": {},
+                            }
+                        }
+                    ]
+                },
             }
         ]
     }
@@ -84,7 +79,7 @@ def patch(
             file=sys.stderr,
         )
 
-    resp = client.post(
+    resp = client.patch(
         f"/open-apis/docx/v1/documents/{doc_id}/blocks/batch_update",
         json=body,
     )

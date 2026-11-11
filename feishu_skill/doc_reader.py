@@ -399,12 +399,15 @@ def _render_block(
         ao = block.get("add_ons") or {}
         cid = ao.get("component_type_id") or ""
         record = ao.get("record")
-        if cid == "blk_mermaid":
+        if cid in ("blk_mermaid", "blk_631fefbbae02400430b8f9f4"):
+            # blk_631fefbbae02400430b8f9f4 = the real Feishu mermaid component
+            # (source under "data"); blk_mermaid is a legacy id this skill once
+            # wrote — it stores under "code" and does NOT render in Feishu.
             code = ""
             if record and record != "null":
                 try:
                     obj = json.loads(record)
-                    code = obj.get("code") or ""
+                    code = obj.get("data") or obj.get("code") or ""
                 except Exception:
                     code = record
             return f"```mermaid\n{code}\n```"
